@@ -1,17 +1,21 @@
 """
 app.py  -  FastAPI backend for Deepfake Detection
 Endpoints:
-  POST /predict          Upload video -> CViT2 + AI-generated detection
-  GET  /xai-video/{id}   Stream Grad-CAM heatmap video
-  GET  /health           Liveness probe
+  POST /predict            Upload video -> full analysis
+  GET  /xai-video/{id}     Stream Grad-CAM heatmap MP4
+  GET  /frames/{id}        Return sampled frames as base64 JSON
+  GET  /health             Liveness probe
 """
 
 import os
 import re
 import sys
+import cv2
+import base64
 import shutil
 import subprocess
 import uuid
+import numpy as np
 from pathlib import Path
 
 from fastapi import FastAPI, File, Query, UploadFile, HTTPException
@@ -26,7 +30,7 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED_EXTS  = {".mp4", ".avi", ".mov", ".mpeg"}
 MAX_UPLOAD_MB = 200
 
-app = FastAPI(title="Deepfake Detection API - CViT2 + ViT", version="3.0")
+app = FastAPI(title="Deepfake Detection API", version="4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -37,42 +41,71 @@ app.add_middleware(
 
 
 def _parse_output(stdout: str):
-    """
-    Parse cvit_prediction.py stdout.
-    Returns: (label, confidence, elapsed, ai_label, ai_confidence, ai_fake_votes, ai_real_votes)
-    """
-    label          = None
-    confidence     = None
-    elapsed        = None
-    ai_label       = None
-    ai_confidence  = None
-    ai_fake_votes  = None
-    ai_real_votes  = None
+    """Parse all fields from cvit_prediction.py stdout."""
+    label                 = None
+    confidence            = None
+    elapsed               = None
+    frame_confidences     = []
+    ai_label              = None
+    ai_confidence         = None
+    ai_fake_votes         = None
+    ai_real_votes         = None
+    ai_frame_confidences  = []
 
-    # CViT2 prediction
     m = re.search(r"Prediction:\s+([0-9.]+)\s+(FAKE|REAL)", stdout)
     if m:
         confidence = float(m.group(1))
         label      = m.group(2)
 
-    # AI detection
+    m = re.search(r"Frame-Confidences:\s+([0-9.,]+)", stdout)
+    if m:
+        frame_confidences = [float(x) for x in m.group(1).split(",") if x]
+
     m = re.search(r"AI-Detection:\s+([0-9.]+)\s+(\w+)", stdout)
     if m:
         ai_confidence = float(m.group(1))
         ai_label      = m.group(2)
 
-    # AI votes
     m = re.search(r"AI-Votes:\s+(\d+)\s+fake\s*/\s*(\d+)\s+real", stdout)
     if m:
         ai_fake_votes = int(m.group(1))
         ai_real_votes = int(m.group(2))
 
-    # Elapsed time
+    m = re.search(r"AI-Frame-Confidences:\s+([0-9.,]+)", stdout)
+    if m:
+        ai_frame_confidences = [float(x) for x in m.group(1).split(",") if x]
+
     m = re.search(r"---\s+([0-9.]+)\s+seconds\s+---", stdout)
     if m:
         elapsed = float(m.group(1))
 
-    return label, confidence, elapsed, ai_label, ai_confidence, ai_fake_votes, ai_real_votes
+    return (label, confidence, elapsed, frame_confidences,
+            ai_label, ai_confidence, ai_fake_votes, ai_real_votes, ai_frame_confidences)
+
+
+def _extract_frames_as_b64(video_path: Path, num_frames: int = 10) -> list:
+    """
+    Sample num_frames from video, return as list of base64 JPEG strings.
+    Used for the frame-by-frame gallery in the frontend.
+    """
+    cap          = cv2.VideoCapture(str(video_path))
+    total        = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    step         = max(1, total // num_frames)
+    frame_idx    = 0
+    frames_b64   = []
+
+    while cap.isOpened() and len(frames_b64) < num_frames:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if frame_idx % step == 0:
+            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            b64    = base64.b64encode(buf.tobytes()).decode("utf-8")
+            frames_b64.append(b64)
+        frame_idx += 1
+
+    cap.release()
+    return frames_b64
 
 
 def _video_stream(path: Path, request_range):
@@ -143,8 +176,7 @@ async def predict_video(
         raise HTTPException(413, f"Video exceeds {MAX_UPLOAD_MB} MB limit.")
 
     cmd = [
-        sys.executable,
-        "cvit_prediction.py",
+        sys.executable, "cvit_prediction.py",
         "--p", str(job_dir),
         "--f", "10",
         "--n", "cvit2",
@@ -157,7 +189,7 @@ async def predict_video(
         cwd=str(CVIT_DIR),
         capture_output=True,
         text=True,
-        timeout=600,   # increased to 10 min - ViT model download on first run
+        timeout=600,
     )
 
     print("=" * 50)
@@ -169,21 +201,44 @@ async def predict_video(
     if proc.returncode != 0:
         raise HTTPException(500, "Prediction script error. Check server logs.")
 
-    label, confidence, elapsed, ai_label, ai_confidence, ai_fake_votes, ai_real_votes = _parse_output(proc.stdout)
+    (label, confidence, elapsed,
+     frame_confidences, ai_label, ai_confidence,
+     ai_fake_votes, ai_real_votes, ai_frame_confidences) = _parse_output(proc.stdout)
 
     if label is None:
         raise HTTPException(500, "Could not parse prediction output.")
 
+    # Extract raw frames from original video
+    raw_frames = _extract_frames_as_b64(video_path, num_frames=10)
+
+    # Extract CViT2 Grad-CAM heatmap frames
+    heatmap_frames = []
+    xai_path = job_dir / "xai_video.mp4"
+    if explain and xai_path.exists():
+        heatmap_frames = _extract_frames_as_b64(xai_path, num_frames=10)
+
+    # Extract ViT attention heatmap frames
+    vit_heatmap_frames = []
+    vit_xai_path = job_dir / "vit_xai_video.mp4"
+    if explain and vit_xai_path.exists():
+        vit_heatmap_frames = _extract_frames_as_b64(vit_xai_path, num_frames=10)
+
     return JSONResponse({
-        "label":          label,
-        "confidence":     round(confidence, 4),
-        "time_taken_sec": round(elapsed, 3) if elapsed else None,
-        "job_id":         job_id if explain else None,
-        # AI detection results
-        "ai_label":       ai_label,
-        "ai_confidence":  round(ai_confidence, 4) if ai_confidence else None,
-        "ai_fake_votes":  ai_fake_votes,
-        "ai_real_votes":  ai_real_votes,
+        "label":                 label,
+        "confidence":            round(confidence, 4),
+        "time_taken_sec":        round(elapsed, 3) if elapsed else None,
+        "job_id":                job_id if explain else None,
+        "frame_confidences":     frame_confidences,
+        # AI detection
+        "ai_label":              ai_label,
+        "ai_confidence":         round(ai_confidence, 4) if ai_confidence else None,
+        "ai_fake_votes":         ai_fake_votes,
+        "ai_real_votes":         ai_real_votes,
+        "ai_frame_confidences":  ai_frame_confidences,
+        # Frames for gallery
+        "raw_frames":            raw_frames,
+        "heatmap_frames":        heatmap_frames,
+        "vit_heatmap_frames":    vit_heatmap_frames,
     })
 
 
@@ -191,10 +246,8 @@ async def predict_video(
 def stream_xai_video(job_id: str, range: str = None):
     if not re.fullmatch(r"[0-9a-f\-]{36}", job_id):
         raise HTTPException(400, "Invalid job_id.")
-
     video_path = UPLOAD_DIR / job_id / "xai_video.mp4"
     if not video_path.exists():
         raise HTTPException(404, "Heatmap video not found.")
-
     status, headers, generator = _video_stream(video_path, range)
     return StreamingResponse(generator(), status_code=status, headers=headers)
