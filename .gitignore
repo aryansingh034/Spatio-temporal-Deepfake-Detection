@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pth
+*.egg-info/
+.env
+
+# Uploads (don't commit user videos)
+backend/uploads/
+
+# Model weights (too large for GitHub)
+cvit/*.pth
+cvit/model/*.pth
+
+# Hugging Face cache
+~/.cache/huggingface/
+
+# Virtual environment
+venv/
+env/
+
+# VSCode
+.vscode/
+
+# Windows
+Thumbs.db
+desktop.ini
