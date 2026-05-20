@@ -1,27 +1,48 @@
 # Python
 __pycache__/
-*.pyc
-*.pth
+*.py[cod]
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Environment and secrets
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
 
-# Uploads (don't commit user videos)
-backend/uploads/
-
-# Model weights (too large for GitHub)
-cvit/*.pth
-cvit/model/*.pth
-
-# Hugging Face cache
-~/.cache/huggingface/
-
-# Virtual environment
+# Virtual environments
 venv/
 env/
+.venv/
 
-# VSCode
+# Logs
+*.log
+
+# Uploads and generated app artifacts
+backend/uploads/
+cvit/result/
+cvit_results.json
+
+# Large model and checkpoint files
+*.pth
+*.pt
+*.pkl
+*.ckpt
+*.bin
+
+# Local datasets and raw media
+cvit/preprocessing/dfdc_data/
+
+# IDE / editor
 .vscode/
+.idea/
+.cvit-git-backup/
 
-# Windows
+# OS files
 Thumbs.db
 desktop.ini
+.DS_Store
+
+# Cache directories
+~/.cache/huggingface/
